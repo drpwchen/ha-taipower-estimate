@@ -105,7 +105,7 @@ def source_error(hass: HomeAssistant, entity_id: str) -> tuple[str, str] | None:
     """選到的 sensor 不能直接當來源時回傳 (錯誤鍵, 建議的 entity_id 或空字串)；可以用或查不到屬性就回 None。
 
     錯誤鍵對應 translations 的 error。只擋「確定是錯的」：功率 sensor（要先用 Integration helper 積成 kWh）、
-    單位是 Wh／MWh（程式不換算，會差 1000 倍）。Emporia Vue 另外：功率版（`_1min`）與每日版（`_1d`，一天歸零一次、
+    單位是 Wh／MWh（設定時一律請使用者改選 kWh；執行中來源才改報 Wh 等能量單位時，tracker 會換算成 kWh）。Emporia Vue 另外：功率版（`_1min`）與每日版（`_1d`，一天歸零一次、
     漏的時間是月版的 30 倍）只要同迴路找得到 `_1mon`，就擋下並指名建議選哪個。
     沒有屬性（還沒有狀態）就放行，不阻擋設定。
     """

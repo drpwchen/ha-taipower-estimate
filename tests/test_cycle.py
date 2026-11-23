@@ -59,30 +59,143 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(s.last_reset(t(2026, 11, 14)), t(2026, 10, 31))
 
 
+T0 = t(2026, 11, 23, 2, 40)
+
+
+def feed(s, values, start=T0, step=timedelta(minutes=5)):
+    """依序送讀數，第 i 筆的時間是 start + i×step；回傳每筆的 Reading。"""
+    return [cycle.apply_reading(s, v, start + i * step) for i, v in enumerate(values)]
+
+
 class ReadingTests(unittest.TestCase):
     def state(self):
         return cycle.CycleState(t(2026, 11, 13), t(2026, 11, 13), 0.0, None, BI_ODD_13.signature, "sensor.m")
 
     def test_first_reading_is_baseline(self):
         s = self.state()
-        self.assertEqual(cycle.apply_reading(s, 12345.6), 0.0)
-        self.assertEqual(s.used, 0.0)
-        cycle.apply_reading(s, 12350.1)
+        r = cycle.apply_reading(s, 12345.6, T0)
+        self.assertEqual((r.kind, r.added, s.used, s.last_time), ("baseline", 0.0, 0.0, T0))
+        cycle.apply_reading(s, 12350.1, T0 + timedelta(hours=1))
         self.assertAlmostEqual(s.used, 4.5)
 
     def test_small_dip_ignored_without_double_count(self):
         s = self.state()
-        for v in (1000.0, 1000.5, 1000.4, 1000.5, 1001.0):
-            cycle.apply_reading(s, v)
+        feed(s, (1000.0, 1000.5, 1000.4, 1000.5, 1001.0))
         # 真實用量 1000.0 → 1001.0 ＝ 1.0；抖動 1000.5→1000.4→1000.5 不應多算
         self.assertAlmostEqual(s.used, 1.0)
 
     def test_meter_reset_counts_new_reading(self):
         s = self.state()
-        for v in (5000.0, 5010.0, 2.0, 5.0):
-            cycle.apply_reading(s, v)
-        # 10（換表前）+ 2（新表從 0 到 2）+ 3 ＝ 15
+        rs = feed(s, (5000.0, 5010.0, 2.0, 5.0), step=timedelta(hours=1))
+        # 10（換表前）+ 2（新表從 0 到 2）+ 3 ＝ 15；每小時 10 度以內，遠低於上限
         self.assertAlmostEqual(s.used, 15.0)
+        self.assertEqual([r.kind for r in rs], ["baseline", "counted", "reset", "counted"])
+
+
+class GlitchTests(unittest.TestCase):
+    """來源讀數異常（GitHub issue #1）：增量換算的平均功率超過 MAX_KW（100 kW）就不計入、只重設基準。
+    預期值都是手算：每筆間隔 5 分鐘＝1/12 小時，100 kW × 1/12 h ≈ 8.3 度是 5 分鐘內能計入的上限。"""
+
+    def state(self, used=0.0, last=None, last_time=None):
+        return cycle.CycleState(t(2026, 11, 13), t(2026, 11, 13), used, last, BI_ODD_13.signature, "sensor.m",
+                                last_time)
+
+    def test_brief_drop_to_zero_then_back(self):
+        # 例 A：87430 → 87431 → 0 → 87431.2 → 87431.5。舊版 used＝87,432.5
+        s = self.state()
+        rs = feed(s, (87430.0, 87431.0, 0.0, 87431.2, 87431.5))
+        self.assertEqual([r.kind for r in rs], ["baseline", "counted", "reset", "rejected", "counted"])
+        self.assertAlmostEqual(s.used, 1.3)                    # 1（掉之前）+ 0.3（彈回之後）；彈回那筆的 0.2 漏掉
+        self.assertGreater(rs[3].kw, 1_000_000)                # 87431.2 度 ÷ 1/12 h ≈ 1,049,174 kW
+
+    def test_brief_drop_to_half_then_back(self):
+        # 例 B：掉到 50000（< 90%）：歸零分支的 50000 度與彈回的 37431.2 度都超過上限
+        s = self.state()
+        rs = feed(s, (87430.0, 87431.0, 50000.0, 87431.2, 87431.5))
+        self.assertEqual([r.kind for r in rs], ["baseline", "counted", "rejected", "rejected", "counted"])
+        self.assertAlmostEqual(s.used, 1.3)
+
+    def test_single_upward_spike(self):
+        # 例 G：50 → 50.05 → 87434.9 → 50.1 → 50.2。尖峰不計；掉回 50.1 走歸零分支，50.1 度 ÷ 1/12 h＝601 kW 也不計
+        s = self.state()
+        rs = feed(s, (50.0, 50.05, 87434.9, 50.1, 50.2))
+        self.assertEqual([r.kind for r in rs], ["baseline", "counted", "rejected", "rejected", "counted"])
+        self.assertAlmostEqual(s.used, 0.15)
+
+    def test_unit_jump_kwh_to_wh_without_conversion(self):
+        # 例 C：tracker 會先換算單位；就算沒換算（單位屬性沒跟著變），87347.5 度 5 分鐘也會被擋
+        s = self.state()
+        rs = feed(s, (87.3, 87.4, 87434.9, 87435.0))
+        self.assertEqual(rs[2].kind, "rejected")
+        self.assertAlmostEqual(s.used, 0.2)                    # 0.1 + 0.1（被擋後從 87434.9 接著算到 87435.0）
+
+    def test_real_monthly_reset_then_climbs_past_old_value(self):
+        # 例 H 延伸：Emporia `_1mon` 在 300.4 歸零，之後每小時 1 度爬了 30 天（720 度），爬過舊值 300 也照常計入
+        s = self.state()
+        feed(s, (300.0, 300.4, 0.2), step=timedelta(minutes=1))
+        climb = [0.2 + h for h in range(1, 721)]
+        rs = feed(s, climb, start=T0 + timedelta(minutes=2, hours=1), step=timedelta(hours=1))
+        self.assertTrue(all(r.kind == "counted" for r in rs))
+        self.assertAlmostEqual(s.used, 0.4 + 0.2 + 720)
+
+    def test_long_downtime_large_delta_counted(self):
+        # HA 停機 10 小時，電表走了 150 度（平均 15 kW）：照常計入
+        s = self.state(used=50.0, last=8000.0, last_time=T0)
+        r = cycle.apply_reading(s, 8150.0, T0 + timedelta(hours=10))
+        self.assertEqual((r.kind, s.used), ("counted", 200.0))
+        self.assertAlmostEqual(r.kw, 15.0)
+
+    def test_repeated_same_value_does_not_shrink_interval(self):
+        # 整數度電表：同一個讀數因屬性改變被觸發很多次（每 10 秒），30 分鐘後才跳 1 度 → 1 度 ÷ 0.5 h＝2 kW，要計入
+        s = self.state()
+        cycle.apply_reading(s, 1000.0, T0)
+        for i in range(1, 180):
+            r = cycle.apply_reading(s, 1000.0, T0 + timedelta(seconds=10 * i))
+            self.assertEqual(r.kind, "unchanged")
+        self.assertEqual(s.last_time, T0)
+        r = cycle.apply_reading(s, 1001.0, T0 + timedelta(minutes=30))
+        self.assertEqual((r.kind, s.used), ("counted", 1.0))
+
+    def test_grace_right_after_rebaseline(self):
+        # 剛設基準幾秒內跳 1 度（整數度電表）：換算是幾百 kW，但在 GRACE_KWH（5 度）以內照常計入
+        s = self.state()
+        cycle.apply_reading(s, 1000.0, T0)
+        r = cycle.apply_reading(s, 1001.0, T0 + timedelta(seconds=5))
+        self.assertEqual((r.kind, s.used), ("counted", 1.0))
+        r = cycle.apply_reading(s, 1006.0, T0 + timedelta(seconds=5))   # 間隔 0、5 度＝剛好寬限：計入
+        self.assertEqual((r.kind, s.used), ("counted", 6.0))
+        r = cycle.apply_reading(s, 1011.5, T0 + timedelta(seconds=10))  # 5 秒 5.5 度：超過寬限也超過上限
+        self.assertEqual((r.kind, s.used, s.last_value), ("rejected", 6.0, 1011.5))
+
+    def test_old_save_without_last_time(self):
+        # 0.2.7 以前的存檔沒有 last_time：讀得進來；升級後第一筆不檢查上限（沒有間隔可算）、照常計入，之後才有上限
+        d = {"period_start": "2026-11-13T00:00:00+08:00", "measure_start": "2026-11-13T00:00:00+08:00",
+             "used": 100.0, "last_value": 8100.0, "schedule_sig": "2/13/odd", "source": "sensor.m"}
+        s = cycle.CycleState.from_dict(d)
+        self.assertIsNone(s.last_time)
+        r = cycle.apply_reading(s, 8102.0, T0)
+        self.assertEqual((r.kind, r.hours, s.used, s.last_time), ("counted", None, 102.0, T0))
+        rs = feed(s, (0.0, 8102.5), start=T0 + timedelta(minutes=5))
+        self.assertEqual([r.kind for r in rs], ["reset", "rejected"])
+        self.assertEqual(s.used, 102.0)
+
+    def test_known_gap_slow_bounce_of_small_meter(self):
+        # 已知漏洞（寫進 CHANGELOG／README）：上限擋的是「短時間的大跳動」。漏網上界＝MAX_KW × 掉下去的時間。
+        # 月歸零的來源在 300 度時掉到 0：1 小時後彈回（300 kW）會被擋；3.5 小時後才彈回（約 86 kW）就會整筆算進去。
+        s = self.state()
+        feed(s, (300.0, 0.0))
+        r = cycle.apply_reading(s, 300.0, T0 + timedelta(minutes=5, hours=1))
+        self.assertEqual((r.kind, s.used), ("rejected", 0.0))
+        s = self.state()
+        feed(s, (300.0, 0.0))
+        r = cycle.apply_reading(s, 300.0, T0 + timedelta(minutes=5, hours=3.5))
+        self.assertEqual((r.kind, s.used), ("counted", 300.0))
+
+    def test_rejection_rebaselines(self):
+        # 被擋之後從新的基準接著算，不會卡住：尖峰之後讀數若就停在高處（例如真的換了一顆讀數很大的表）
+        s = self.state()
+        feed(s, (100.0, 101.0, 90000.0, 90001.0, 90002.5))
+        self.assertAlmostEqual(s.used, 1.0 + 1.0 + 1.5)
 
 
 class LifecycleTests(unittest.TestCase):
@@ -102,7 +215,7 @@ class LifecycleTests(unittest.TestCase):
         cycle.roll_over(s, BI_ODD_13, t(2026, 11, 13, 0, 0))
         self.assertEqual((s.period_start, s.measure_start, s.used, s.last_value),
                          (t(2026, 11, 13), t(2026, 11, 13), 0.0, 8000.0))
-        cycle.apply_reading(s, 8003.0)
+        cycle.apply_reading(s, 8003.0, t(2026, 11, 13, 0, 5))
         self.assertAlmostEqual(s.used, 3.0)
 
     def test_restart_after_missed_reset_starts_fresh(self):
@@ -137,6 +250,8 @@ class LifecycleTests(unittest.TestCase):
 
     def test_state_roundtrip(self):
         s = cycle.CycleState(t(2026, 11, 13), t(2026, 11, 15, 9, 30), 12.5, 8000.25, "2/13/odd", "sensor.m")
+        self.assertEqual(cycle.CycleState.from_dict(json.loads(json.dumps(s.to_dict()))), s)
+        s.last_time = t(2026, 11, 20, 8, 15)
         self.assertEqual(cycle.CycleState.from_dict(json.loads(json.dumps(s.to_dict()))), s)
 
 

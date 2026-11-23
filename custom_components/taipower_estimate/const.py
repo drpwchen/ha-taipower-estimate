@@ -26,6 +26,10 @@ TICK_MINUTES = 5             # 沒有新讀數時，多久更新一次天數／�
 STORAGE_VERSION = 1
 SAVE_DELAY = 30              # 秒；讀數更新後延遲寫檔，避免每秒寫一次
 
+# 來源讀數執行中的單位換算（設定精靈只在設定時檢查一次；之後來源改報 Wh 等單位時照這裡換成 kWh）。
+# 沒有單位就當 kWh；不在表裡的單位（W、kW 等功率）跳過不計。
+ENERGY_UNIT_TO_KWH = {"kWh": 1.0, "Wh": 0.001, "MWh": 1000.0, "GWh": 1_000_000.0, "mWh": 0.000_001}
+
 RATES_FILE = Path(__file__).parent / "rates.json"
 
 

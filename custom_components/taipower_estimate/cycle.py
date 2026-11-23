@@ -6,6 +6,7 @@
                  安裝在週期中途、或 HA 停機錯過抄表日時會晚於 period_start（partial）。
   used           measure_start 以來累積的度數（只有在抄表日歸零）。
   last_value     上一次看到的電表總累積讀數；None ＝ 下一個讀數只當基準、不計入。
+  last_time      last_value 是什麼時候讀到的（讀數數值有變才更新）；None ＝ 舊版存檔，下一筆不檢查上限。
 """
 from __future__ import annotations
 
@@ -17,6 +18,8 @@ from . import calc
 
 ON_TIME_GRACE = timedelta(minutes=10)   # 計時器晚這麼多以內仍算「準時歸零」
 METER_RESET_RATIO = 0.9                 # 讀數掉到上次的 90% 以下才當成電表歸零／換表
+MAX_KW = 100.0                          # 兩筆讀數之間的平均功率超過這個值＝讀數異常，不計入
+GRACE_KWH = 5.0                         # 不論間隔多短，這麼多度以內都照常計入（整數度電表剛重設基準就跳 1 度）
 
 
 @dataclass(frozen=True)
@@ -73,6 +76,7 @@ class CycleState:
     last_value: float | None = None
     schedule_sig: str = ""
     source: str = ""
+    last_time: datetime | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -82,10 +86,12 @@ class CycleState:
             "last_value": self.last_value,
             "schedule_sig": self.schedule_sig,
             "source": self.source,
+            "last_time": self.last_time.isoformat() if self.last_time else None,
         }
 
     @classmethod
     def from_dict(cls, d: dict) -> CycleState:
+        lt = d.get("last_time")   # 0.2.7 以前的存檔沒有這個鍵
         return cls(
             period_start=datetime.fromisoformat(d["period_start"]),
             measure_start=datetime.fromisoformat(d["measure_start"]),
@@ -93,6 +99,7 @@ class CycleState:
             last_value=d.get("last_value"),
             schedule_sig=d.get("schedule_sig", ""),
             source=d.get("source", ""),
+            last_time=datetime.fromisoformat(lt) if lt else None,
         )
 
 
@@ -143,24 +150,52 @@ def roll_over(state: CycleState, schedule: Schedule, now: datetime) -> None:
         state.last_value = None           # 停機期間跨期的度數不能算進新的一期
 
 
-def apply_reading(state: CycleState, value: float) -> float:
-    """吃一個電表總累積讀數，回傳這次加進 used 的度數。
+@dataclass(frozen=True)
+class Reading:
+    """apply_reading 的結果。kind：
+    baseline  第一筆，只當基準          unchanged  數值沒變（只有屬性變）
+    jitter    小幅下降，忽略            counted    正常計入
+    reset     掉到 90% 以下，當成電表歸零／換表，新讀數計入
+    rejected  換算平均功率超過 MAX_KW，不計入、只把基準改成這一筆
+    """
+    kind: str
+    added: float = 0.0
+    previous: float | None = None
+    hours: float | None = None    # 與上一筆被採用讀數的間隔；舊存檔沒有時間時是 None
+    kw: float | None = None       # 這次增量換算的平均功率（間隔 0 時是 inf）
+
+
+def apply_reading(state: CycleState, value: float, at: datetime) -> Reading:
+    """吃一個電表總累積讀數（kWh）與讀到的時間，把增量加進 used。
 
     讀數下降：掉很多（< 上次 × 0.9）當成電表歸零／換表，新讀數整個算用量（同 utility_meter
     total_increasing）；小幅下降當成抖動，忽略且不更新基準。
+    增量（含歸零那一筆）換算成平均功率超過 MAX_KW、又多於 GRACE_KWH：當成來源讀數異常（短暫掉到 0
+    又彈回、單筆尖峰、單位跳動），不計入，基準改成這一筆，之後從這裡接著算。
+    last_time 只在讀數數值改變時前進：只有屬性改變的事件不能把間隔縮短。
     """
-    if state.last_value is None:
-        state.last_value = value
-        return 0.0
-    delta = value - state.last_value
+    prev = state.last_value
+    if prev is None:
+        state.last_value, state.last_time = value, at
+        return Reading("baseline")
+    if value == prev:
+        return Reading("unchanged", previous=prev)
+    delta = value - prev
+    kind = "counted"
     if delta < 0:
-        if value < state.last_value * METER_RESET_RATIO:
-            delta = value
-        else:
-            return 0.0
+        if value >= prev * METER_RESET_RATIO:
+            return Reading("jitter", previous=prev)
+        delta, kind = value, "reset"
+    hours = kw = None
+    if state.last_time is not None:
+        hours = max((at - state.last_time).total_seconds() / 3600, 0.0)
+        kw = delta / hours if hours > 0 else (float("inf") if delta > 0 else 0.0)
+        if delta > max(MAX_KW * hours, GRACE_KWH):
+            state.last_value, state.last_time = value, at
+            return Reading("rejected", 0.0, prev, hours, kw)
     state.used += delta
-    state.last_value = value
-    return delta
+    state.last_value, state.last_time = value, at
+    return Reading(kind, delta, prev, hours, kw)
 
 
 @dataclass

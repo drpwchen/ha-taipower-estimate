@@ -5,7 +5,7 @@ import logging
 from datetime import datetime, timedelta
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.const import ATTR_UNIT_OF_MEASUREMENT, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import Event, EventStateChangedData, HomeAssistant, State, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import (
@@ -26,6 +26,7 @@ from .const import (
     CONF_SOURCE,
     DEFAULT_PARITY,
     DOMAIN,
+    ENERGY_UNIT_TO_KWH,
     MIN_DAYS,
     SAVE_DELAY,
     STORAGE_VERSION,
@@ -62,6 +63,7 @@ class CycleTracker:
         self._store: Store = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}")
         self._unsubs: list = []
         self._unsub_reset = None
+        self._warned_units: set[str] = set()
 
     async def async_start(self) -> None:
         now = dt_util.now()
@@ -102,7 +104,28 @@ class CycleTracker:
             value = float(st.state)
         except ValueError:
             return False
-        cycle.apply_reading(self.state, value)
+        unit = st.attributes.get(ATTR_UNIT_OF_MEASUREMENT)
+        factor = 1.0 if unit in (None, "") else ENERGY_UNIT_TO_KWH.get(unit)
+        if factor is None:
+            if unit not in self._warned_units:          # 同一個單位只警告一次，免得每筆讀數洗 log
+                self._warned_units.add(unit)
+                _LOGGER.warning("%s: source %s reports unit '%s', which is not an energy unit; "
+                                "readings are skipped until it reports kWh again",
+                                self.entry.title, self.source, unit)
+            return False
+        if factor != 1.0 and unit not in self._warned_units:
+            self._warned_units.add(unit)
+            _LOGGER.warning("%s: source %s reports unit '%s'; converting to kWh",
+                            self.entry.title, self.source, unit)
+        r = cycle.apply_reading(self.state, value * factor, dt_util.utcnow())
+        if r.kind == "rejected":
+            _LOGGER.warning("%s: source %s jumped %s -> %s kWh in %.2f h (%.0f kW, limit %.0f kW); "
+                            "not counted, using the new reading as baseline",
+                            self.entry.title, self.source, r.previous, value * factor, r.hours,
+                            r.kw, cycle.MAX_KW)
+        elif r.kind == "reset":
+            _LOGGER.warning("%s: source %s dropped %s -> %s kWh; treated as a meter reset, %s kWh counted",
+                            self.entry.title, self.source, r.previous, value * factor, r.added)
         return True
 
     @callback

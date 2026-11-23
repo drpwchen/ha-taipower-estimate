@@ -127,11 +127,13 @@ async def test_state_survives_reload(hass: HomeAssistant, tz, freezer) -> None:
     freezer.move_to(local(2026, 11, 13, 0, 0))
     hass.states.async_set(SRC, "100")
     entry = await setup_entry(hass)
+    freezer.tick(timedelta(days=1))                              # 讀數要隔一段時間（同一瞬間跳 50 度會被當成異常）
     hass.states.async_set(SRC, "150")
     await hass.async_block_till_done()
     assert await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()
     assert val(hass, "cycle_energy") == "50.0"
+    freezer.tick(timedelta(hours=2))
     hass.states.async_set(SRC, "160")                            # 停機時電表持續走 → 差值補回
     await hass.async_block_till_done()
     assert val(hass, "cycle_energy") == "60.0"
@@ -169,6 +171,85 @@ async def test_remove_entry_deletes_storage(hass: HomeAssistant, tz, hass_storag
     await hass.config_entries.async_remove(entry.entry_id)
     await hass.async_block_till_done()
     assert key not in hass_storage
+
+
+# ---- 來源讀數異常：不合理的跳動不能灌進已用度數（GitHub issue #1）----
+
+KWH = {"unit_of_measurement": "kWh", "device_class": "energy"}
+
+
+async def feed(hass, freezer, readings, attrs=KWH, step=timedelta(minutes=5)):
+    """每隔 step 送一筆來源讀數（第一筆在目前時間；之前要先 setup_entry）。"""
+    for v in readings:
+        freezer.tick(step)
+        hass.states.async_set(SRC, str(v), attrs)
+        await hass.async_block_till_done()
+
+
+async def test_brief_drop_to_zero_then_back_is_not_counted(hass: HomeAssistant, tz, freezer, caplog) -> None:
+    # 來源短暫回報 0、5 分鐘後彈回原水位：舊版把整個累積讀數 87,431.2 加進去
+    freezer.move_to(local(2026, 11, 23, 2, 40))
+    hass.states.async_set(SRC, "87430", KWH)
+    await setup_entry(hass)
+    await feed(hass, freezer, [87431, 0, 87431.2, 87431.5])
+    # 87430→87431 計 1；掉到 0 當歸零（加 0）；彈回 87431.2 換算幾十萬 kW → 不計、重設基準；之後 +0.3
+    assert val(hass, "cycle_energy") == "1.3"
+    assert "not counted" in caplog.text
+
+
+async def test_brief_drop_to_half_then_back_is_not_counted(hass: HomeAssistant, tz, freezer) -> None:
+    # 掉到 50000（< 90%）再彈回：舊版一樣算成 87,432.2
+    freezer.move_to(local(2026, 11, 23, 2, 40))
+    hass.states.async_set(SRC, "87430", KWH)
+    await setup_entry(hass)
+    await feed(hass, freezer, [87431, 50000, 87431.2, 87431.5])
+    assert val(hass, "cycle_energy") == "1.3"
+
+
+async def test_single_upward_spike_is_not_counted(hass: HomeAssistant, tz, freezer) -> None:
+    # 一筆向上的壞讀數、下一筆掉回正常：舊版加了尖峰再把掉回當換表，共 87,435
+    freezer.move_to(local(2026, 11, 23, 2, 40))
+    hass.states.async_set(SRC, "50", KWH)
+    await setup_entry(hass)
+    await feed(hass, freezer, [50.05, 87434.9, 50.1, 50.2])
+    # 計 0.05；尖峰不計；掉回 50.1 當歸零但 50.1 度在 5 分鐘內＝601 kW → 也不計；50.1→50.2 計 0.1
+    assert val(hass, "cycle_energy") == "0.15"
+
+
+async def test_unit_change_is_converted_or_skipped(hass: HomeAssistant, tz, freezer, caplog) -> None:
+    freezer.move_to(local(2026, 11, 23, 2, 40))
+    hass.states.async_set(SRC, "87.3", KWH)
+    await setup_entry(hass)
+    await feed(hass, freezer, [87.4])
+    # 來源改報 Wh：87434.9 Wh＝87.4349 kWh → 只多 0.0349（舊版把 87347.5 整段加進去）
+    await feed(hass, freezer, [87434.9], attrs={"unit_of_measurement": "Wh", "device_class": "energy"})
+    assert val(hass, "cycle_energy") == "0.135"
+    # 功率單位不是電表讀數：跳過、記 warning，基準不動
+    await feed(hass, freezer, [850, 900], attrs={"unit_of_measurement": "W", "device_class": "power"})
+    assert val(hass, "cycle_energy") == "0.135"
+    assert caplog.text.count("unit 'W'") == 1                       # 同一個單位只警告一次
+    await feed(hass, freezer, [87.5])                               # 換回 kWh：87.4349 → 87.5
+    assert val(hass, "cycle_energy") == "0.2"
+
+
+async def test_upgrade_from_save_without_last_time(hass: HomeAssistant, tz, freezer, hass_storage) -> None:
+    # 0.2.7 以前的存檔沒有 last_time：讀得進來，升級重開後的第一筆照常計入，之後有上限
+    freezer.move_to(local(2026, 11, 23, 9, 0))
+    hass_storage[f"{DOMAIN}.old_entry"] = {
+        "version": 1, "minor_version": 1, "key": f"{DOMAIN}.old_entry",
+        "data": {"period_start": "2026-11-13T00:00:00+08:00", "measure_start": "2026-11-13T00:00:00+08:00",
+                 "used": 100.0, "last_value": 8100.0, "schedule_sig": "2/13/odd", "source": SRC},
+    }
+    hass.states.async_set(SRC, "8102", KWH)
+    entry = MockConfigEntry(domain=DOMAIN, title="台電電費估算", data=DATA, entry_id="old_entry", unique_id=SRC)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert val(hass, "cycle_energy") == "102.0"                      # 停機期間的 2 度補回
+    await feed(hass, freezer, [0, 8102.5])                           # 掉到 0 再彈回：彈回那筆不計
+    assert val(hass, "cycle_energy") == "102.0"
+    await feed(hass, freezer, [8103])
+    assert val(hass, "cycle_energy") == "102.5"
 
 
 FORM = {"profile": "residential", "months": "2", "reading_day": 13, "reading_parity": "odd"}
