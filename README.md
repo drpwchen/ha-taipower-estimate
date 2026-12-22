@@ -264,6 +264,7 @@ python tools/gen_brand.py                 # 重畫整合品牌圖 brand/icon.png
 
 # 整合在 HA core 裡的測試（Linux／WSL／macOS；HA 不支援 Windows，Python 3.14）
 pip install pytest-homeassistant-custom-component
+python tools/ha_bluetooth_pins.py > /tmp/bluetooth-pins.txt && pip install -r /tmp/bluetooth-pins.txt   # 藍牙套件對齊 HA 的版本
 python -m pytest
 ```
 

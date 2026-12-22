@@ -30,6 +30,8 @@ jobs:
         with:
           python-version: "3.14"
       - run: pip install pytest-homeassistant-custom-component pyyaml jinja2
+      # 藍牙套件照 HA 自己 manifest 的版本裝（原因見 tools/ha_bluetooth_pins.py）
+      - run: python tools/ha_bluetooth_pins.py > "$RUNNER_TEMP/bluetooth-pins.txt" && pip install -r "$RUNNER_TEMP/bluetooth-pins.txt"
       - run: python -m unittest discover -s tests -v
       - run: python tools/gen_package.py --check
       - run: python -m pytest -v

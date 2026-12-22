@@ -2,6 +2,13 @@
 
 格式參考 Keep a Changelog；版本號：費率更新 → minor，邏輯修正 → patch。
 
+## [Unreleased]
+
+### 開發與測試
+
+- 修好 Home Assistant 測試（`tests_ha`）在全新安裝時全部失敗：pip 會裝到最新的 `habluetooth`（10.x 拿掉測試外掛要用的函式）。
+  現在用 `tools/ha_bluetooth_pins.py` 照 HA 自己 manifest 的版本裝藍牙套件。整合本身沒有改動。
+
 ## [0.2.7] - 2026-11-24
 
 ### 修正
